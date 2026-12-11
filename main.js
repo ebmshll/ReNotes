@@ -1435,6 +1435,35 @@ function computeSortInfo(file, settings, owner) {
   return { timestamp: mtime, priority: 0, reason: tr("檔案修改"), opened, localEdit, fileMtime: mtime };
 }
 
+// Sort order of the recent list: higher priority first, then newer time, then path.
+// Kept identical to the comparator buildRecentNotes has always used.
+function compareSortKeys(a, b) {
+  const priorityDiff = b.priority - a.priority;
+  if (priorityDiff !== 0) return priorityDiff;
+  const diff = b.timestamp - a.timestamp;
+  if (diff !== 0) return diff;
+  return a.path.localeCompare(b.path);
+}
+
+// True when two different entries compare as equal (or the comparison is not a
+// number). The stable full sort then keeps vault order, which an index that
+// inserts entries one at a time cannot reproduce, so the index steps aside.
+function isSortTie(result) {
+  return !(result < 0) && !(result > 0);
+}
+
+// Position of the first entry in `sorted` that does not sort before `key`.
+function lowerBoundSortKey(sorted, key) {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (compareSortKeys(sorted[middle], key) < 0) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 function pruneActivity(settings, existingPathSet, maxEntries = 2000) {
   const map = getActivityMap(settings);
   let changed = false;
@@ -1741,7 +1770,10 @@ class RecentNotesFeedView extends ItemView {
       attr: { "aria-label": tr("重新整理") }
     });
     refreshButton.textContent = "↻";
-    refreshButton.addEventListener("click", () => this.refresh({ force: true }));
+    refreshButton.addEventListener("click", () => {
+      if (this.plugin.sortIndex) this.plugin.sortIndex.trusted = false;
+      this.refresh({ force: true });
+    });
 
     if (this.plugin.settings.debugMode) {
       const debugButton = headerActions.createEl("button", {
@@ -3758,7 +3790,10 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     this.addCommand({
       id: "refresh-recent-notes-feed",
       name: tr("重新整理 ReNotes"),
-      callback: () => this.refreshViews()
+      callback: () => {
+        if (this.sortIndex) this.sortIndex.trusted = false;
+        this.refreshViews();
+      }
     });
 
     for (const pinned of [true, false]) {
@@ -3782,6 +3817,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("modify", (file) => this.onVaultChanged(file)));
     this.registerEvent(this.app.vault.on("create", (file) => this.onVaultChanged(file)));
     this.registerEvent(this.app.vault.on("delete", (file) => {
+      this.noteSortIndexEvent(file);
       if (file && isSyncRecordPath(file.path)) {
         if (this.settings.syncSortHistory && file.path !== this.getOwnSyncRecordPath()) this.syncReadDebounced();
         return;
@@ -3797,6 +3833,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       this.scheduleRefresh();
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      this.noteSortIndexEvent(file);
       if ((file && isSyncRecordPath(file.path)) || isSyncRecordPath(oldPath)) {
         if (this.settings.syncSortHistory) this.syncReadDebounced();
         return;
@@ -4757,6 +4794,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
   }
 
   onVaultChanged(file) {
+    this.noteSortIndexEvent(file);
     if (file && isSyncRecordPath(file.path)) {
       if (this.settings.syncSortHistory && file.path !== this.getOwnSyncRecordPath()) this.syncReadDebounced();
       return; // Never feed internal sync markdown into Recent, and never re-read on own writes.
@@ -5634,12 +5672,9 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     return true;
   }
 
-  async buildRecentNotes(settings = this.settings) {
-    const startedAt = nowMs();
-    const maxNotes = Math.max(1, Number(this.settings.maxNotes) || DEFAULT_SETTINGS.maxNotes);
-    const snippetLines = getEffectiveSnippetLines(this.settings);
-    const excludedTags = normalizeExcludedTags(settings.excludedTags);
-
+  // Original selection: score and sort every eligible file on each refresh.
+  // Kept as the reference that the index is checked against in debug mode and tests.
+  selectRecentCandidatesFull(settings, folderRules, pinnedSet, maxNotes) {
     const allFiles = this.app.vault.getFiles();
     const allRecentFiles = [];
     let totalMarkdown = 0;
@@ -5650,19 +5685,6 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       if (file.extension === "md") totalMarkdown += 1;
       else if (file.extension === "canvas") totalCanvas += 1;
     }
-    // 每次建構只解析一次資料夾規則與釘選清單，避免每個檔案重複計算。
-    const folderRules = this.getFolderRules(settings);
-    const pinnedSet = new Set(this.settings.pinnedPaths);
-    const existingPaths = new Set(allFiles.map((file) => file.path));
-    const prunedActivity = pruneActivity(this, existingPaths);
-    if (prunedActivity) this.saveActivityDebounced();
-
-    if (this.itemCache) {
-      for (const path of Array.from(this.itemCache.keys())) {
-        if (!existingPaths.has(path)) this.itemCache.delete(path);
-      }
-    }
-
     const folderFilteredFiles = allRecentFiles.filter((file) => this.shouldIncludeFile(file, settings, folderRules));
     const filesWithSortInfo = folderFilteredFiles
       .map((file) => {
@@ -5685,12 +5707,342 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
 
     const recentCandidates = new Set(filesWithSortInfo.filter((candidate) => !pinnedSet.has(candidate.file.path)).slice(0, maxNotes * 3).map((candidate) => candidate.file.path));
     const files = filesWithSortInfo.filter((candidate) => recentCandidates.has(candidate.file.path) || pinnedSet.has(candidate.file.path));
-
-    const stats = {
+    return {
+      files,
       totalFiles: allRecentFiles.length,
       totalMarkdown,
       totalCanvas,
       afterFolderFilter: folderFilteredFiles.length,
+      mode: "full"
+    };
+  }
+
+  // Everything that decides which files are eligible and how they score, apart
+  // from per-file values the index checks one by one.
+  getSortIndexSignature(settings) {
+    const omitPins = (key, value) => key === "pinnedPaths" ? undefined : value;
+    try {
+      return JSON.stringify([this.settings, settings], omitPins);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // Vault events tell the sort index which files to look at again; anything it
+  // cannot follow file by file (a folder moved or deleted) makes the next refresh
+  // re-check every file.
+  noteSortIndexEvent(file) {
+    const index = this.sortIndex;
+    if (!index) return;
+    if (file instanceof TFile) index.dirty.add(file);
+    else index.trusted = false;
+  }
+
+  // Same result as selectRecentCandidatesFull. The index remembers each file's
+  // score and position, and re-scores and moves only files whose path, time,
+  // size, activity, effective-edit or sync record changed. Files named by vault
+  // events since the last refresh are checked one by one; every file is checked
+  // again on the first refresh, after a folder change, at least every 30
+  // seconds, and on a manual refresh.
+  selectRecentCandidates(settings, folderRules, pinnedSet, maxNotes, options = {}) {
+    const signature = this.getSortIndexSignature(settings);
+    if (signature === null) return this.selectRecentCandidatesFull(settings, folderRules, pinnedSet, maxNotes);
+    const activityMap = getActivityMap(this);
+    const effectiveMap = this.effectiveRecords || Object.create(null);
+    const sharedActivity = this.mergedSyncActivity || null;
+    const sharedEffective = this.mergedSyncEffective instanceof Map ? this.mergedSyncEffective : null;
+    let index = this.sortIndex;
+    if (!index || index.signature !== signature || index.activityMap !== activityMap
+      || index.effectiveMap !== effectiveMap || index.sharedActivity !== sharedActivity
+      || index.sharedEffective !== sharedEffective) {
+      index = this.sortIndex = {
+        signature, activityMap, effectiveMap, sharedActivity, sharedEffective,
+        entries: new Map(), sorted: [], generation: 0, ready: false, ties: false,
+        trusted: false, scannedAt: 0, dirty: new Set(), activitySnapshot: new Map(), effectiveSnapshot: new Map(),
+        totals: { totalFiles: 0, totalMarkdown: 0, totalCanvas: 0, afterFolderFilter: 0 }
+      };
+    }
+    const effectiveMode = settings.sortMode === "effective";
+    const now = Date.now();
+    const totals = index.totals;
+    const changed = [];
+    const removed = [];
+    let unusualKeys = false;
+
+    const contribute = (entry, sign) => {
+      if (!entry.supported) return;
+      totals.totalFiles += sign;
+      if (entry.extension === "md") totals.totalMarkdown += sign;
+      else if (entry.extension === "canvas") totals.totalCanvas += sign;
+      if (entry.eligible) totals.afterFolderFilter += sign;
+    };
+    // Re-reads one file's inputs; returns true when its score or eligibility may have changed.
+    const refreshEntry = (file, entry) => {
+      const path = file.path;
+      const mtime = getFileStatNumber(file, "mtime");
+      const size = getFileStatNumber(file, "size");
+      const activity = activityMap[path];
+      const effective = effectiveMap[path];
+      const shared = sharedActivity ? sharedActivity[path] : undefined;
+      const sharedVersions = sharedEffective ? sharedEffective.get(path) : undefined;
+      const pathChanged = entry.path !== path;
+      if (!pathChanged && entry.mtime === mtime && entry.size === size && entry.activity === activity
+        && entry.effective === effective && entry.shared === shared && entry.sharedVersions === sharedVersions) return false;
+      const before = { inSorted: entry.inSorted, priority: entry.priority, timestamp: entry.timestamp, path: entry.path };
+      if (pathChanged) {
+        entry.supported = isSupportedRecentFile(file, this.settings);
+        entry.extension = file.extension;
+      }
+      entry.path = path;
+      entry.mtime = mtime;
+      entry.size = size;
+      entry.activity = activity;
+      entry.effective = effective;
+      entry.shared = shared;
+      entry.sharedVersions = sharedVersions;
+      if (pathChanged) entry.eligible = entry.supported && this.shouldIncludeFile(file, settings, folderRules);
+      if (entry.eligible) {
+        const sortInfo = computeSortInfo(file, settings, this);
+        if (effectiveMode && effective && (effective.m !== mtime || effective.s !== size)) sortInfo.timestamp = mtime;
+        entry.priority = sortInfo.priority || 0;
+        entry.timestamp = sortInfo.timestamp;
+      }
+      changed.push({ entry, before });
+      return true;
+    };
+    const newEntry = (file, order) => ({ file, path: null, order, seen: 0, supported: false, eligible: false,
+      extension: "", inSorted: false, priority: 0, timestamp: 0 });
+    const snapshot = (map) => {
+      const result = new Map();
+      for (const path of Object.keys(map)) result.set(path, map[path]);
+      return result;
+    };
+
+    const canSkipScan = !options.fullScan && index.ready && !index.ties && index.trusted && now - index.scannedAt < 30000;
+    if (canSkipScan) {
+      // Files named by vault events, plus files whose activity or effective-edit record changed.
+      const toCheck = new Set(index.dirty);
+      const lookup = (path) => {
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (file instanceof TFile) toCheck.add(file);
+      };
+      for (const [mapName, snapshotName] of [["activityMap", "activitySnapshot"], ["effectiveMap", "effectiveSnapshot"]]) {
+        const map = index[mapName];
+        const previous = index[snapshotName];
+        const keys = Object.keys(map);
+        let differs = keys.length !== previous.size;
+        for (const path of keys) {
+          if (previous.get(path) !== map[path]) { differs = true; lookup(path); }
+        }
+        if (differs) {
+          for (const path of previous.keys()) if (!(path in map)) lookup(path);
+          index[snapshotName] = snapshot(map);
+        }
+      }
+      for (const file of toCheck) {
+        const exists = this.app.vault.getAbstractFileByPath(file.path) === file;
+        let entry = index.entries.get(file);
+        if (!exists) {
+          if (entry) {
+            contribute(entry, -1);
+            index.entries.delete(file);
+            if (entry.inSorted) removed.push(entry);
+          }
+          continue;
+        }
+        if (!entry) {
+          entry = newEntry(file, Infinity);
+          index.entries.set(file, entry);
+        } else contribute(entry, -1);
+        refreshEntry(file, entry);
+        contribute(entry, 1);
+        if (entry.eligible && (!Number.isFinite(entry.timestamp) || !Number.isFinite(entry.priority))) unusualKeys = true;
+      }
+      index.dirty.clear();
+    } else {
+      const generation = ++index.generation;
+      const allFiles = this.app.vault.getFiles();
+      totals.totalFiles = 0;
+      totals.totalMarkdown = 0;
+      totals.totalCanvas = 0;
+      totals.afterFolderFilter = 0;
+      for (let order = 0; order < allFiles.length; order += 1) {
+        const file = allFiles[order];
+        let entry = index.entries.get(file);
+        if (!entry) {
+          entry = newEntry(file, order);
+          index.entries.set(file, entry);
+        }
+        entry.seen = generation;
+        entry.order = order;
+        refreshEntry(file, entry);
+        contribute(entry, 1);
+        if (entry.eligible && (!Number.isFinite(entry.timestamp) || !Number.isFinite(entry.priority))) unusualKeys = true;
+      }
+      if (index.entries.size !== allFiles.length) {
+        for (const [file, entry] of index.entries) {
+          if (entry.seen === generation) continue;
+          index.entries.delete(file);
+          if (entry.inSorted) removed.push(entry);
+        }
+      }
+      index.dirty.clear();
+      index.activitySnapshot = snapshot(activityMap);
+      index.effectiveSnapshot = snapshot(effectiveMap);
+      index.trusted = true;
+      index.scannedAt = now;
+    }
+
+    const fullSort = () => {
+      const sorted = [];
+      for (const entry of index.entries.values()) {
+        entry.inSorted = entry.eligible;
+        if (entry.eligible) sorted.push(entry);
+      }
+      // Vault order first, so the stable sort settles ties exactly as before.
+      sorted.sort((a, b) => a.order - b.order);
+      sorted.sort(compareSortKeys);
+      let ties = unusualKeys;
+      for (let i = 1; i < sorted.length && !ties; i += 1) {
+        if (isSortTie(compareSortKeys(sorted[i - 1], sorted[i]))) ties = true;
+      }
+      index.sorted = sorted;
+      index.ties = ties;
+      index.ready = true;
+    };
+
+    const moves = changed.length + removed.length;
+    const needsFullSort = options.fullSort || !index.ready || index.ties || unusualKeys || moves > 64 && moves * 8 > index.sorted.length;
+    if (needsFullSort && canSkipScan) {
+      // Scores already moved, so the list must be rebuilt; a full sort also needs
+      // every file's current vault position, so re-check everything first.
+      index.trusted = false;
+      return this.selectRecentCandidates(settings, folderRules, pinnedSet, maxNotes, { fullScan: true, fullSort: true });
+    }
+    if (needsFullSort) {
+      fullSort();
+    } else if (moves > 0) {
+      // Changed entries already carry their new scores, so take them out in one
+      // pass instead of searching for them, then insert each at its new place.
+      const moving = new Set(removed);
+      for (const { entry, before } of changed) {
+        if (before.inSorted) moving.add(entry);
+        entry.inSorted = false;
+      }
+      for (const entry of removed) entry.inSorted = false;
+      const sorted = moving.size ? index.sorted.filter((entry) => !moving.has(entry)) : index.sorted;
+      let tie = false;
+      for (const { entry } of changed) {
+        if (!entry.eligible || index.entries.get(entry.file) !== entry) continue;
+        const position = lowerBoundSortKey(sorted, entry);
+        if ((position < sorted.length && isSortTie(compareSortKeys(entry, sorted[position])))
+          || (position > 0 && isSortTie(compareSortKeys(sorted[position - 1], entry)))) {
+          tie = true;
+          break;
+        }
+        sorted.splice(position, 0, entry);
+        entry.inSorted = true;
+      }
+      index.sorted = sorted;
+      if (tie) {
+        if (canSkipScan) {
+          // The list is half updated; rebuild it from a full check.
+          index.trusted = false;
+          return this.selectRecentCandidates(settings, folderRules, pinnedSet, maxNotes, { fullScan: true, fullSort: true });
+        }
+        fullSort();
+      }
+    }
+
+    let files;
+    const limit = maxNotes * 3;
+    if (index.ties) {
+      // Equal keys: keep the original filter over the stably sorted list.
+      const recent = new Set(index.sorted.filter((entry) => !pinnedSet.has(entry.path)).slice(0, limit).map((entry) => entry.path));
+      files = index.sorted.filter((entry) => recent.has(entry.path) || pinnedSet.has(entry.path)).map((entry) => ({ file: entry.file }));
+    } else {
+      const picked = [];
+      const pickedPins = new Set();
+      let regular = 0;
+      for (let position = 0; position < index.sorted.length && regular < limit; position += 1) {
+        const entry = index.sorted[position];
+        if (pinnedSet.has(entry.path)) pickedPins.add(entry.path);
+        else regular += 1;
+        picked.push(entry);
+      }
+      let addedPins = false;
+      for (const path of pinnedSet) {
+        if (pickedPins.has(path)) continue;
+        const file = this.app.vault.getAbstractFileByPath(path);
+        const entry = file instanceof TFile ? index.entries.get(file) : null;
+        if (!entry || !entry.inSorted || entry.path !== path) continue;
+        picked.push(entry);
+        addedPins = true;
+      }
+      if (addedPins) picked.sort(compareSortKeys);
+      files = picked.map((entry) => ({ file: entry.file }));
+    }
+    return {
+      files,
+      totalFiles: totals.totalFiles,
+      totalMarkdown: totals.totalMarkdown,
+      totalCanvas: totals.totalCanvas,
+      afterFolderFilter: totals.afterFolderFilter,
+      mode: index.ties ? "index-ties" : canSkipScan ? "index-events" : "index-scan"
+    };
+  }
+
+  // Debug mode: run both selections and report any difference. The full result is used.
+  selectRecentCandidatesChecked(settings, folderRules, pinnedSet, maxNotes) {
+    const indexed = this.selectRecentCandidates(settings, folderRules, pinnedSet, maxNotes);
+    const full = this.selectRecentCandidatesFull(settings, folderRules, pinnedSet, maxNotes);
+    const describe = (result) => JSON.stringify([result.files.map((candidate) => candidate.file.path),
+      result.totalFiles, result.totalMarkdown, result.totalCanvas, result.afterFolderFilter]);
+    if (describe(indexed) !== describe(full)) {
+      this.sortIndexMismatches = (this.sortIndexMismatches || 0) + 1;
+      console.warn("ReNotes: sort index differed from the full sort; using the full result", { indexed: describe(indexed), full: describe(full) });
+      this.sortIndex = null;
+    }
+    full.mode = "full-checked";
+    full.indexMismatches = this.sortIndexMismatches || 0;
+    return full;
+  }
+
+  async buildRecentNotes(settings = this.settings) {
+    const startedAt = nowMs();
+    const maxNotes = Math.max(1, Number(this.settings.maxNotes) || DEFAULT_SETTINGS.maxNotes);
+    const snippetLines = getEffectiveSnippetLines(this.settings);
+    const excludedTags = normalizeExcludedTags(settings.excludedTags);
+
+    // 每次建構只解析一次資料夾規則與釘選清單，避免每個檔案重複計算。
+    const folderRules = this.getFolderRules(settings);
+    const pinnedSet = new Set(this.settings.pinnedPaths);
+    const fileExists = { has: (path) => this.app.vault.getAbstractFileByPath(path) instanceof TFile };
+    const prunedActivity = pruneActivity(this, fileExists);
+    if (prunedActivity) this.saveActivityDebounced();
+
+    if (this.itemCache) {
+      for (const path of Array.from(this.itemCache.keys())) {
+        if (!fileExists.has(path)) this.itemCache.delete(path);
+      }
+    }
+
+    // Debug mode compares the index with a full sort on every 20th refresh.
+    this.sortIndexCheckCount = (this.sortIndexCheckCount || 0) + 1;
+    const checkIndex = this.settings.debugMode && this.sortIndexCheckCount % 20 === 1;
+    const selection = checkIndex
+      ? this.selectRecentCandidatesChecked(settings, folderRules, pinnedSet, maxNotes)
+      : this.selectRecentCandidates(settings, folderRules, pinnedSet, maxNotes);
+    const files = selection.files;
+    const { totalFiles, totalMarkdown, totalCanvas, afterFolderFilter } = selection;
+
+    const stats = {
+      totalFiles,
+      totalMarkdown,
+      totalCanvas,
+      afterFolderFilter,
+      sortIndex: selection.mode,
+      sortIndexMismatches: this.sortIndexMismatches || 0,
       readCount: 0,
       skippedByTags: 0,
       readErrors: 0,
