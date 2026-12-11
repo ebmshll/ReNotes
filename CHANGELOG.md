@@ -9,6 +9,13 @@
 - The rename dialog ignores the Enter key that confirms an input-method candidate (Zhuyin, Cangjie, Pinyin and others) and cannot submit twice.
 - **繁體中文：**清單重新整理時保留捲動位置、已開啟的篩選面板與搜尋焦點，內容沒變就不重畫，打字自動存檔不再讓清單跳回頂端；按重新整理鈕仍會完整重畫。排除標籤改讀 Obsidian 的標籤快取：屬性清單裡的每個標籤都算、含連字號的標籤不再被拆開、不分大小寫，排除 `#archive` 也會排除 `#archive/2024`。釘選的筆記改名或刪除後，釘選狀態會正確存檔。篩選指示只在面板裡有臨時變更時亮起，「清除篩選」回到已存設定，不再清空排除資料夾與標籤。重新命名視窗用輸入法按 Enter 選字時不會送出，也不會重複送出。
 
+## Unreleased — Performance, step 1 / 效能改善第一步
+
+- Note previews read only the start of a note: the plugin stops once it has the three lines a card can show, instead of cleaning the whole note. Parsing a 1 MB note drops from about 37 ms to 3 ms, and the in-memory cache keeps 3 preview lines per note instead of every line (about 115 MB down to about 2 MB for 1,200 notes of 50 KB). Previews are unchanged: a test compares the new and old output on 6,000 generated notes, including unclosed code fences, comments, CRLF line endings and very long lines.
+- Folder filters and the pin list are read once per refresh instead of once per file, and the Markdown/Canvas counts for debug output are taken in the same pass. In the benchmark a warm refresh takes about 15–35% less time on vaults of 10,000 to 100,000 notes.
+- Typing no longer computes a hash of the whole note when the result would not be used: files over the hash size limit, or with edit tracking or content confirmation turned off.
+- **繁體中文：**卡片預覽只讀筆記開頭，取到最多三行就停，不再清理整篇；1 MB 筆記解析約從 37ms 降到 3ms，記憶體快取每篇只存三行預覽（1,200 篇 50 KB 筆記約從 115 MB 降到 2 MB），預覽內容與先前完全一致。資料夾篩選與釘選清單每次重新整理只讀一次。打字時若雜湊不會被用到（檔案超過大小上限、或關閉編輯追蹤與內容確認），就不再計算整篇雜湊。
+
 ## 1.3.0 — Flexible layouts and smarter recent notes / 多種版面與近期筆記改進
 
 - Release the four list layouts with separate desktop/mobile preferences: Classic cards, Compact list, Slim cards and Two-column wall. Desktop keeps Classic cards; mobile defaults to Slim cards. Choose Mobile layout → Classic cards to restore the previous appearance.

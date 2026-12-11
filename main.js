@@ -632,19 +632,36 @@ function cleanInlineMarkdown(text) {
     .trim();
 }
 
-function stripMarkdownForSnippet(content, basename) {
-  let text = removeYamlFrontmatter(content);
+const SNIPPET_CACHE_LINES = 3;
+const SNIPPET_PREFIX_CHARS = 4096;
 
-  // Remove fenced code blocks and HTML comments.
-  text = text.replace(/```[\s\S]*?```/g, "");
+function removeSnippetBlocks(text) {
+  return text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/~~~[\s\S]*?~~~/g, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+}
+
+// Same three removals as removeSnippetBlocks, applied to a prefix that ends on a
+// line break. Returns null when a block opener is left without its closer inside
+// the prefix, because the full text would remove more than the prefix can see.
+function removeSnippetBlocksFromPrefix(prefix) {
+  let text = prefix.replace(/```[\s\S]*?```/g, "");
+  if (text.includes("```")) return null;
   text = text.replace(/~~~[\s\S]*?~~~/g, "");
+  if (text.includes("~~~")) return null;
   text = text.replace(/<!--[\s\S]*?-->/g, "");
+  if (text.includes("<!--")) return null;
+  return text;
+}
 
+function collectSnippetLines(text, basename, limit) {
   const lines = text.split(/\r?\n/g);
   const cleanedLines = [];
   let skippedFirstH1 = false;
 
   for (const rawLine of lines) {
+    if (cleanedLines.length >= limit) break;
     let line = rawLine.trim();
     if (!line) continue;
 
@@ -675,6 +692,29 @@ function stripMarkdownForSnippet(content, basename) {
   }
 
   return cleanedLines;
+}
+
+// Returns the cleaned preview lines of a note. With a limit, only the first
+// `limit` lines are returned and only as much of the note is read as those lines
+// need; the result always equals the first `limit` lines of the unlimited call.
+function stripMarkdownForSnippet(content, basename, limit) {
+  const text = removeYamlFrontmatter(content);
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : Infinity;
+  if (max !== Infinity) {
+    let prefixChars = SNIPPET_PREFIX_CHARS;
+    while (prefixChars < text.length) {
+      const cut = text.lastIndexOf("\n", prefixChars - 1);
+      if (cut >= 0) {
+        const cleanedPrefix = removeSnippetBlocksFromPrefix(text.slice(0, cut + 1));
+        if (cleanedPrefix !== null) {
+          const lines = collectSnippetLines(cleanedPrefix, basename, max);
+          if (lines.length >= max) return lines;
+        }
+      }
+      prefixChars *= 2;
+    }
+  }
+  return collectSnippetLines(removeSnippetBlocks(text), basename, max);
 }
 
 function shortenUrl(url) {
@@ -3798,7 +3838,9 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
         if (file instanceof TFile && file.extension === "md" && input
           && input.path === file.path && Date.now() - input.at < 1500
           && editor && typeof editor.getValue === "function") {
-          this.markFileEditedLocally(file, simpleContentHash(editor.getValue()));
+          // Hash the editor text only when the confirmation step will use it; large files,
+          // disabled tracking and disabled content confirmation never read this hash.
+          this.markFileEditedLocally(file, this.needsLocalEditHash(file) ? simpleContentHash(editor.getValue()) : null);
         }
       }));
     } catch (error) {
@@ -4297,6 +4339,13 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       && !isMetadataOnlyFile(file, this.settings)) {
       this.updateContentHashBaseline(file, "open");
     }
+  }
+
+  needsLocalEditHash(file) {
+    return this.settings.trackLocalEdits !== false
+      && this.settings.confirmContentChange !== false
+      && isSupportedRecentFile(file, this.settings)
+      && !this.shouldSkipHashForSize(file);
   }
 
   markFileEditedLocally(file, expectedHash) {
@@ -4879,7 +4928,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
   parseFileForCache(file, content) {
     const isCanvas = file.extension === "canvas";
     const canvasInfo = isCanvas ? parseCanvasContent(content, this.isCacheableFile(file)) : null;
-    const markdownLines = isCanvas ? [] : stripMarkdownForSnippet(content, file.basename);
+    const markdownLines = isCanvas ? [] : stripMarkdownForSnippet(content, file.basename, SNIPPET_CACHE_LINES);
     const h1 = isCanvas ? "" : getFirstH1(content);
     const tags = isCanvas ? [] : collectTags(content);
     const imageLinks = isCanvas ? [] : getNoteImageLinks(content);
@@ -5038,7 +5087,8 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
   }
 
   async copyDebugInfo() {
-    const stats = this.lastBuildStats || {};
+    const stats = { ...(this.lastBuildStats || {}) };
+    stats.activityCount = Object.keys(getActivityMap(this)).length;
     const info = {
       version: this.manifest && this.manifest.version,
       settings: this.settings,
@@ -5559,15 +5609,24 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     });
     modal.open();
   }
-  shouldIncludeFile(file, settings = this.settings) {
+  getFolderRules(settings = this.settings) {
+    return {
+      includedFolders: normalizeList(settings.includedFolders),
+      excludedFolders: normalizeList(settings.excludedFolders)
+    };
+  }
+
+  // folderRules is optional: buildRecentNotes passes rules parsed once per build.
+  shouldIncludeFile(file, settings = this.settings, folderRules = null) {
     if (!isSupportedRecentFile(file, settings)) return false;
 
-    const includedFolders = normalizeList(settings.includedFolders);
+    const rules = folderRules || this.getFolderRules(settings);
+    const includedFolders = rules.includedFolders;
     if (includedFolders.length > 0 && !includedFolders.some((folder) => fileIsInFolder(file, folder))) {
       return false;
     }
 
-    const excludedFolders = normalizeList(settings.excludedFolders);
+    const excludedFolders = rules.excludedFolders;
     if (excludedFolders.some((folder) => fileIsInFolder(file, folder))) {
       return false;
     }
@@ -5582,7 +5641,18 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     const excludedTags = normalizeExcludedTags(settings.excludedTags);
 
     const allFiles = this.app.vault.getFiles();
-    const allRecentFiles = allFiles.filter((file) => isSupportedRecentFile(file, this.settings));
+    const allRecentFiles = [];
+    let totalMarkdown = 0;
+    let totalCanvas = 0;
+    for (const file of allFiles) {
+      if (!isSupportedRecentFile(file, this.settings)) continue;
+      allRecentFiles.push(file);
+      if (file.extension === "md") totalMarkdown += 1;
+      else if (file.extension === "canvas") totalCanvas += 1;
+    }
+    // 每次建構只解析一次資料夾規則與釘選清單，避免每個檔案重複計算。
+    const folderRules = this.getFolderRules(settings);
+    const pinnedSet = new Set(this.settings.pinnedPaths);
     const existingPaths = new Set(allFiles.map((file) => file.path));
     const prunedActivity = pruneActivity(this, existingPaths);
     if (prunedActivity) this.saveActivityDebounced();
@@ -5593,7 +5663,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       }
     }
 
-    const folderFilteredFiles = allRecentFiles.filter((file) => this.shouldIncludeFile(file, settings));
+    const folderFilteredFiles = allRecentFiles.filter((file) => this.shouldIncludeFile(file, settings, folderRules));
     const filesWithSortInfo = folderFilteredFiles
       .map((file) => {
         const sortInfo = computeSortInfo(file, settings, this);
@@ -5613,19 +5683,20 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
         return String(a.file.path).localeCompare(String(b.file.path));
       });
 
-    const recentCandidates = new Set(filesWithSortInfo.filter((candidate) => !this.isPinned(candidate.file.path)).slice(0, maxNotes * 3).map((candidate) => candidate.file.path));
-    const files = filesWithSortInfo.filter((candidate) => recentCandidates.has(candidate.file.path) || this.isPinned(candidate.file.path));
+    const recentCandidates = new Set(filesWithSortInfo.filter((candidate) => !pinnedSet.has(candidate.file.path)).slice(0, maxNotes * 3).map((candidate) => candidate.file.path));
+    const files = filesWithSortInfo.filter((candidate) => recentCandidates.has(candidate.file.path) || pinnedSet.has(candidate.file.path));
 
     const stats = {
       totalFiles: allRecentFiles.length,
-      totalMarkdown: allRecentFiles.filter((file) => file.extension === "md").length,
-      totalCanvas: allRecentFiles.filter((file) => file.extension === "canvas").length,
+      totalMarkdown,
+      totalCanvas,
       afterFolderFilter: folderFilteredFiles.length,
       readCount: 0,
       skippedByTags: 0,
       readErrors: 0,
       sortMode: settings.sortMode || "mtime",
-      activityCount: Object.keys(getActivityMap(this)).length,
+      // Only shown in debug output; counting every activity entry is skipped otherwise.
+      activityCount: this.settings.debugMode ? Object.keys(getActivityMap(this)).length : null,
       confirmContentChange: this.settings.confirmContentChange !== false,
       hashDebounceMs: this.getEffectiveHashDebounceMs(),
       maxHashFileSizeBytes: this.getMaxHashFileSizeBytes(),
