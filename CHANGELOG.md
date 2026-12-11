@@ -1,5 +1,14 @@
 # Changelog / 更新紀錄
 
+## Unreleased — Review fixes / 審查修正
+
+- Keep the sidebar's scroll position, open filter panel and search focus when the list refreshes, and skip the redraw entirely when nothing visible changed. Autosave no longer makes the list jump back to the top. The refresh button still forces a full redraw.
+- Excluded tags now read tags from Obsidian's metadata cache, so every tag in a Properties list counts, hyphenated tags stay whole, matching ignores case, and excluding `#archive` also excludes nested tags such as `#archive/2024`. The fallback parser handles YAML block lists too.
+- Pins now survive renaming or deleting a pinned note: the updated pin list is saved instead of being restored from the previous copy on the next launch.
+- The filter indicator only lights up for temporary changes made in the panel. **Clear filters** returns to the saved settings instead of emptying your excluded folders and tags and resetting the sort order.
+- The rename dialog ignores the Enter key that confirms an input-method candidate (Zhuyin, Cangjie, Pinyin and others) and cannot submit twice.
+- **繁體中文：**清單重新整理時保留捲動位置、已開啟的篩選面板與搜尋焦點，內容沒變就不重畫，打字自動存檔不再讓清單跳回頂端；按重新整理鈕仍會完整重畫。排除標籤改讀 Obsidian 的標籤快取：屬性清單裡的每個標籤都算、含連字號的標籤不再被拆開、不分大小寫，排除 `#archive` 也會排除 `#archive/2024`。釘選的筆記改名或刪除後，釘選狀態會正確存檔。篩選指示只在面板裡有臨時變更時亮起，「清除篩選」回到已存設定，不再清空排除資料夾與標籤。重新命名視窗用輸入法按 Enter 選字時不會送出，也不會重複送出。
+
 ## 1.3.0 — Flexible layouts and smarter recent notes / 多種版面與近期筆記改進
 
 - Release the four list layouts with separate desktop/mobile preferences: Classic cards, Compact list, Slim cards and Two-column wall. Desktop keeps Classic cards; mobile defaults to Slim cards. Choose Mobile layout → Classic cards to restore the previous appearance.

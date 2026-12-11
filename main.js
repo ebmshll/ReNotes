@@ -10,6 +10,7 @@ const {
   Platform,
   setIcon,
   addIcon,
+  getAllTags,
   moment
 } = require("obsidian");
 
@@ -848,19 +849,53 @@ function getCanvasSearchText(info) {
   ].filter(Boolean).join(" ");
 }
 
+function normalizeTagName(tag) {
+  const clean = String(tag || "").trim().replace(/^["']|["']$/g, "").trim();
+  if (!clean || clean === "#") return "";
+  return clean.startsWith("#") ? clean : "#" + clean;
+}
+
+function collectFrontmatterTags(frontmatterText) {
+  const tags = [];
+  const lines = String(frontmatterText || "").split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = lines[index].match(/^(tags|tag)\s*:\s*(.*)$/i);
+    if (!match) continue;
+    const value = match[2].trim();
+    if (value) {
+      const bracketed = /^\[.*\]$/.test(value);
+      const parts = bracketed ? value.slice(1, -1).split(",") : value.split(/[,\s]+/);
+      for (const part of parts) tags.push(normalizeTagName(part));
+      continue;
+    }
+    // YAML block list: the format Obsidian's Properties panel writes.
+    for (index += 1; index < lines.length; index += 1) {
+      const item = lines[index].match(/^\s*-\s*(.*)$/);
+      if (item) tags.push(normalizeTagName(item[1]));
+      else if (lines[index].trim()) { index -= 1; break; }
+    }
+  }
+  return tags.filter(Boolean);
+}
+
+function normalizeExcludedTags(value) {
+  return normalizeList(value).map((tag) => normalizeTagName(tag).toLowerCase()).filter(Boolean);
+}
+
+// Excluding "#archive" also excludes "#Archive" and nested tags like "#archive/2024".
+function matchesExcludedTag(tags, excludedTags) {
+  if (!Array.isArray(tags) || !excludedTags || excludedTags.length === 0) return false;
+  return tags.some((tag) => {
+    const value = normalizeTagName(tag).toLowerCase();
+    return !!value && excludedTags.some((excluded) => value === excluded || value.startsWith(excluded + "/"));
+  });
+}
+
 function collectTags(content) {
   const tags = new Set();
   const frontmatter = content.match(/^---\s*[\r\n]([\s\S]*?)[\r\n]---/);
   if (frontmatter) {
-    const fm = frontmatter[1];
-    const tagLines = fm.match(/^tags:\s*([\s\S]*?)(?=\n\w|$)/m);
-    if (tagLines) {
-      String(tagLines[1])
-        .split(/[\s,\[\]\r\n-]+/g)
-        .map((tag) => tag.trim())
-        .filter(Boolean)
-        .forEach((tag) => tags.add(tag.startsWith("#") ? tag : "#" + tag));
-    }
+    collectFrontmatterTags(frontmatter[1]).forEach((tag) => tags.add(tag));
   }
   const inlineMatches = content.match(/(^|\s)#([\p{L}\p{N}_/-]+)/gu) || [];
   for (const match of inlineMatches) {
@@ -1462,8 +1497,9 @@ class RecentNotesFeedView extends ItemView {
     await this.refresh();
   }
 
-  async refresh() {
+  async refresh(options = {}) {
     if (!this.rootEl) return;
+    if (options && options.force) this.lastRenderSignature = null;
     if (this.loading) {
       this.refreshPending = true;
       return this.refreshPromise;
@@ -1477,10 +1513,15 @@ class RecentNotesFeedView extends ItemView {
           if (!this.rootEl) return;
           if (this.refreshPending) continue;
           this.items = items;
+          const signature = this.getRenderSignature(items);
+          // Autosave fires vault events constantly; leave the DOM alone when nothing visible changed.
+          if (signature && signature === this.lastRenderSignature && this.listEl) continue;
           this.render();
+          this.lastRenderSignature = signature;
         } while (this.refreshPending);
       } catch (error) {
         console.error("ReNotes: refresh failed", error);
+        this.lastRenderSignature = null;
         new Notice(tr("ReNotes 載入失敗，請查看 Console"));
         this.renderError(error);
       } finally {
@@ -1488,6 +1529,38 @@ class RecentNotesFeedView extends ItemView {
       }
     })();
     return this.refreshPromise;
+  }
+
+  getRenderSignature(items) {
+    try {
+      const now = Date.now();
+      return JSON.stringify({
+        minute: Math.floor(now / 60000), // relative times like "5 minutes ago"
+        day: getRecentLocalDayKey(now),
+        pinned: this.plugin.settings.pinnedPaths,
+        settings: this.getFilterSettings(),
+        items
+      }, (key, value) => key === "file" ? undefined : value);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  captureViewState() {
+    const root = this.rootEl;
+    if (!root) return { scrollTop: 0, panelOpen: false, searchFocused: false };
+    const doc = root.ownerDocument || document;
+    const active = doc.activeElement;
+    const panel = root.querySelector(".recent-notes-filter-panel");
+    const search = root.querySelector(".recent-notes-feed-search");
+    const searchFocused = !!search && active === search;
+    return {
+      scrollTop: root.scrollTop || 0,
+      panelOpen: !!panel && !panel.hidden,
+      searchFocused,
+      selectionStart: searchFocused ? search.selectionStart : null,
+      selectionEnd: searchFocused ? search.selectionEnd : null
+    };
   }
 
   async onClose() {
@@ -1591,6 +1664,7 @@ class RecentNotesFeedView extends ItemView {
   render() {
     const root = this.rootEl;
     if (!root) return;
+    const previousState = this.captureViewState();
     this.renderingLayout = true;
     this.clearItemInteractions();
     root.empty();
@@ -1627,7 +1701,7 @@ class RecentNotesFeedView extends ItemView {
       attr: { "aria-label": tr("重新整理") }
     });
     refreshButton.textContent = "↻";
-    refreshButton.addEventListener("click", () => this.refresh());
+    refreshButton.addEventListener("click", () => this.refresh({ force: true }));
 
     if (this.plugin.settings.debugMode) {
       const debugButton = headerActions.createEl("button", {
@@ -1730,9 +1804,23 @@ class RecentNotesFeedView extends ItemView {
     });
     this.updateWidth(Number.NaN);
     this.renderFilterPanel(panel);
+    if (previousState.panelOpen) {
+      panel.hidden = false;
+      this.filterButton.setAttribute("aria-expanded", "true");
+    }
 
     this.listEl = root.createDiv({ cls: "recent-notes-feed-list" });
-    this.renderList(root);
+    this.renderList({ restoreScrollTop: previousState.scrollTop });
+
+    if (previousState.searchFocused) {
+      const search = root.querySelector(".recent-notes-feed-search");
+      if (search) {
+        search.focus({ preventScroll: true });
+        if (previousState.selectionStart !== null) {
+          try { search.setSelectionRange(previousState.selectionStart, previousState.selectionEnd); } catch (error) { /* type=search may refuse */ }
+        }
+      }
+    }
   }
 
   getCurrentTypeFilters() {
@@ -1797,10 +1885,17 @@ class RecentNotesFeedView extends ItemView {
   }
 
   hasActiveFilters() {
-    const settings = this.getFilterSettings();
-    return !!this.searchQuery || this.getCurrentTypeFilters().length > 0
-      || ["includedFolders", "excludedFolders", "excludedTags"].some((key) => normalizeList(settings[key]).length > 0)
-      || settings.sortMode !== DEFAULT_SETTINGS.sortMode;
+    return !!this.searchQuery || this.getCurrentTypeFilters().length > 0 || this.hasFilterOverrides();
+  }
+
+  // Only temporary panel changes count as filters; the user's saved settings are the baseline.
+  hasFilterOverrides() {
+    const overrides = this.filterOverrides || {};
+    const saved = this.plugin.settings;
+    const has = (key) => Object.prototype.hasOwnProperty.call(overrides, key);
+    return ["includedFolders", "excludedFolders", "excludedTags"].some((key) =>
+      has(key) && normalizeList(overrides[key]).join("\n") !== normalizeList(saved[key]).join("\n"))
+      || (has("sortMode") && overrides.sortMode !== saved.sortMode);
   }
 
   async clearFilters() {
@@ -1814,7 +1909,7 @@ class RecentNotesFeedView extends ItemView {
       this.plugin.settings.typeFilterSelection = [];
       await this.plugin.saveSettings();
     }
-    this.filterOverrides = { includedFolders: "", excludedFolders: "", excludedTags: "", sortMode: DEFAULT_SETTINGS.sortMode };
+    this.filterOverrides = {};
     await this.refresh();
   }
 
@@ -2044,8 +2139,10 @@ class RecentNotesFeedView extends ItemView {
     this.dateNavigatorCleanup = () => document.removeEventListener("pointerdown", onOutside, true);
   }
 
-  renderList() {
+  renderList(options = {}) {
     if (!this.listEl) return;
+    const restoreScrollTop = options && Number.isFinite(options.restoreScrollTop) && options.restoreScrollTop > 0
+      ? options.restoreScrollTop : 0;
     this.clearItemInteractions();
     this.renderGeneration = (this.renderGeneration || 0) + 1;
     const generation = this.renderGeneration;
@@ -2150,18 +2247,29 @@ class RecentNotesFeedView extends ItemView {
     const batchSize = Math.max(5, Math.min(Number(this.plugin.settings.renderBatchSize) || 30, 100));
     const useProgressiveRender = this.plugin.settings.progressiveRender !== false && visibleItems.length > batchSize;
 
+    const scrollRoot = this.rootEl;
     if (!useProgressiveRender) {
       for (const item of visibleItems) appendItem(item);
+      if (restoreScrollTop && scrollRoot) scrollRoot.scrollTop = restoreScrollTop;
       return;
     }
 
     let index = 0;
+    let restorePending = restoreScrollTop > 0 && !!scrollRoot;
     const renderBatch = () => {
       if (!this.listEl || generation !== this.renderGeneration) return;
-      const end = Math.min(index + batchSize, visibleItems.length);
-      for (; index < end; index += 1) {
-        appendItem(visibleItems[index]);
-      }
+      // When restoring a scroll position, render enough batches up front to reach it in the same frame.
+      do {
+        const end = Math.min(index + batchSize, visibleItems.length);
+        for (; index < end; index += 1) {
+          appendItem(visibleItems[index]);
+        }
+        if (restorePending && (index >= visibleItems.length
+          || scrollRoot.scrollHeight - scrollRoot.clientHeight >= restoreScrollTop)) {
+          scrollRoot.scrollTop = restoreScrollTop;
+          restorePending = false;
+        }
+      } while (restorePending && index < visibleItems.length);
       if (index < visibleItems.length) {
         scheduleUiTask(renderBatch);
       }
@@ -3511,18 +3619,29 @@ class RenameFileModal extends Modal {
     const cancelButton = buttonsEl.createEl("button", { text: tr("取消") });
     const submitButton = buttonsEl.createEl("button", { text: tr("重新命名"), cls: "mod-cta" });
 
+    let submitting = false;
     const submit = async () => {
-      if (!this.inputEl) return;
+      if (!this.inputEl || submitting) return;
+      submitting = true;
       submitButton.disabled = true;
-      const ok = await this.onSubmit(this.inputEl.value);
-      submitButton.disabled = false;
-      if (ok) this.close();
+      try {
+        const ok = await this.onSubmit(this.inputEl.value);
+        if (ok) this.close();
+      } finally {
+        submitting = false;
+        submitButton.disabled = false;
+      }
     };
 
     cancelButton.addEventListener("click", () => this.close());
     submitButton.addEventListener("click", submit);
     this.inputEl.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") submit();
+      // Enter that confirms an IME candidate (Zhuyin, Cangjie, Pinyin…) must not submit.
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
       if (event.key === "Escape") this.close();
     });
 
@@ -3631,7 +3750,9 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       this.invalidateFileCache(file);
       this.removeActivityForFile(file);
       this.changeEffectivePaths(file, null);
+      const pinsBeforeDelete = this.settings.pinnedPaths.slice();
       this.settings.pinnedPaths = this.settings.pinnedPaths.filter((path) => path !== file.path && !path.startsWith(file.path + "/"));
+      this.markPinsChanged(pinsBeforeDelete);
       if (this.settings.syncSortHistory) this.syncWriteDebounced();
       this.scheduleRefresh();
     }));
@@ -3644,7 +3765,9 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       this.migrateActivityPath(file, oldPath);
       this.migrateCachePath(file, oldPath);
       this.changeEffectivePaths(file, oldPath);
+      const pinsBeforeRename = this.settings.pinnedPaths.slice();
       this.settings.pinnedPaths = normalizePinnedPaths(this.settings.pinnedPaths.map((path) => path === oldPath ? file.path : path.startsWith(oldPath + "/") ? file.path + path.slice(oldPath.length) : path));
+      this.markPinsChanged(pinsBeforeRename);
       if (this.settings.syncSortHistory) this.syncWriteDebounced();
       this.scheduleRefresh();
     }));
@@ -3994,6 +4117,27 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
 
   isPinned(path) {
     return this.settings.pinnedPaths.includes(path);
+  }
+
+  getFileTags(file, entry) {
+    // Prefer Obsidian's own parser; fall back to our cached parse while the metadata cache is warming up.
+    try {
+      const cache = this.app.metadataCache && this.app.metadataCache.getFileCache(file);
+      if (cache && typeof getAllTags === "function") {
+        const tags = getAllTags(cache);
+        if (Array.isArray(tags)) return Array.from(new Set(tags.map(normalizeTagName).filter(Boolean)));
+      }
+    } catch (error) {
+      console.warn("ReNotes: could not read tags from metadata cache", error);
+    }
+    return entry && Array.isArray(entry.tags) ? entry.tags : [];
+  }
+
+  markPinsChanged(previous) {
+    const current = this.settings.pinnedPaths;
+    if (previous.length === current.length && previous.every((path, index) => path === current[index])) return;
+    this.pendingPinSave = true;
+    if (this.savePinsDebounced) this.savePinsDebounced();
   }
 
   setPinned(path, pinned) {
@@ -5435,7 +5579,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     const startedAt = nowMs();
     const maxNotes = Math.max(1, Number(this.settings.maxNotes) || DEFAULT_SETTINGS.maxNotes);
     const snippetLines = getEffectiveSnippetLines(this.settings);
-    const excludedTags = normalizeList(settings.excludedTags).map((tag) => tag.startsWith("#") ? tag : "#" + tag);
+    const excludedTags = normalizeExcludedTags(settings.excludedTags);
 
     const allFiles = this.app.vault.getFiles();
     const allRecentFiles = allFiles.filter((file) => isSupportedRecentFile(file, this.settings));
@@ -5517,9 +5661,9 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
       if (!entry) continue;
       const sortInfo = computeSortInfo(file, settings, this);
 
-      const tags = Array.isArray(entry.tags) ? entry.tags : [];
+      const tags = file.extension === "md" ? this.getFileTags(file, entry) : (Array.isArray(entry.tags) ? entry.tags : []);
       if (file.extension === "md" && excludedTags.length > 0) {
-        if (tags.some((tag) => excludedTags.includes(tag))) {
+        if (matchesExcludedTag(tags, excludedTags)) {
           stats.skippedByTags += 1;
           continue;
         }
