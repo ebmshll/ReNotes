@@ -1585,12 +1585,20 @@ class RecentNotesFeedView extends ItemView {
           const signature = this.getRenderSignature(items);
           // Autosave fires vault events constantly; leave the DOM alone when nothing visible changed.
           if (signature && signature === this.lastRenderSignature && this.listEl) continue;
-          this.render();
+          // Settings, filters and layout are as they were at the last full draw, so the
+          // header and filter panel would come out the same: redraw only the list.
+          if (this.listEl && this.rootEl.contains(this.listEl) && this.lastRenderContext
+            && this.lastRenderContext === this.getRenderContext()) {
+            this.renderList({ restoreScrollTop: this.rootEl.scrollTop || 0 });
+          } else {
+            this.render();
+          }
           this.lastRenderSignature = signature;
         } while (this.refreshPending);
       } catch (error) {
         console.error("ReNotes: refresh failed", error);
         this.lastRenderSignature = null;
+        this.lastRenderContext = null;
         new Notice(tr("ReNotes 載入失敗，請查看 Console"));
         this.renderError(error);
       } finally {
@@ -1613,6 +1621,67 @@ class RecentNotesFeedView extends ItemView {
     } catch (error) {
       return null;
     }
+  }
+
+  // Everything outside the item list that a full draw depends on. Pins only mark
+  // cards and the pinned section, which the list draws itself.
+  getRenderContext() {
+    try {
+      return JSON.stringify({
+        settings: this.getFilterSettings(),
+        layout: this.listLayout || "",
+        language: resolveReNotesLanguage()
+      }, (key, value) => key === "pinnedPaths" ? undefined : value);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // A card can be moved into the new list unchanged only when everything it was
+  // drawn from is the same: the item, its time texts, pin and active marks, the
+  // thumbnail state, and the settings and layout.
+  getCardSignature(item, currentPath, pinned, context) {
+    if (context === null) return null;
+    try {
+      const imagePath = item.type === "image" ? item.path : item.imagePath;
+      let resource = null;
+      if (imagePath && typeof this.plugin.app.vault.getResourcePath === "function") {
+        const file = getImageFile(this.plugin.app, imagePath);
+        resource = file ? this.plugin.app.vault.getResourcePath(file) : null;
+      }
+      return JSON.stringify([
+        context,
+        item,
+        formatNoteTime(item.mtime),
+        formatTime(item.mtime, this.plugin.settings.dateFormat),
+        !!pinned,
+        !!currentPath && item.path === currentPath,
+        imagePath ? this.plugin.failedImageThumbnails.has(imagePath) : false,
+        resource,
+        this.plugin.app.vault.getName ? this.plugin.app.vault.getName() : "",
+        isMobilePlatform()
+      ], (key, value) => key === "file" ? undefined : value);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  takeOrRenderCard(item, currentPath, container, pinned, previousCards, context) {
+    const signature = this.getCardSignature(item, currentPath, pinned, context);
+    const cached = signature !== null ? previousCards.get(item.path) : null;
+    let card;
+    if (cached && cached.signature === signature) {
+      previousCards.delete(item.path);
+      card = cached.card;
+      // The active mark may have moved since this card was drawn (refreshActiveItemMarks).
+      card.toggleClass("is-active", !!currentPath && item.path === currentPath);
+      container.appendChild(card);
+      if (card.rnfInteractionCleanup) this.itemInteractionCleanups.push(card.rnfInteractionCleanup);
+    } else {
+      card = this.renderItemCard(item, currentPath, container, pinned);
+    }
+    if (signature !== null) this.cardCache.set(item.path, { signature, card });
+    return card;
   }
 
   captureViewState() {
@@ -1648,6 +1717,8 @@ class RecentNotesFeedView extends ItemView {
   renderError(error) {
     const root = this.rootEl;
     if (!root) return;
+    this.lastRenderContext = null;
+    this.cardCache = new Map();
     root.empty();
     root.createDiv({ cls: "recent-notes-feed-title", text: tr("近期") });
     root.createDiv({ cls: "recent-notes-feed-empty", text: tr("載入失敗。") });
@@ -1747,6 +1818,7 @@ class RecentNotesFeedView extends ItemView {
     this.applyDensityClass();
     this.renderingLayout = false;
     if (this.listLayout !== "classic" && !this.plugin.settings.showSearch) this.searchExpanded = false;
+    this.lastRenderContext = this.getRenderContext();
 
     const top = root.createDiv({ cls: "recent-notes-feed-top" });
     const header = top.createDiv({ cls: "recent-notes-feed-header" });
@@ -2223,6 +2295,10 @@ class RecentNotesFeedView extends ItemView {
     this.pendingDateJump = null;
     this.dateAnchors = new Map();
     this.listEl.empty();
+    // Cards from the last draw, by path; unchanged ones are moved into the new list.
+    const previousCards = this.cardCache || new Map();
+    this.cardCache = new Map();
+    const cardContext = this.getRenderContext();
 
     let visibleItems = this.getFilteredItems();
     this.updateCount(visibleItems.length);
@@ -2307,7 +2383,7 @@ class RecentNotesFeedView extends ItemView {
         dateNavigatorRendered = true;
       }
 
-      const card = this.renderItemCard(item, currentPath, container, isPinned);
+      const card = this.takeOrRenderCard(item, currentPath, container, isPinned, previousCards, cardContext);
       card.dataset.day = dayKey;
       if (!this.dateAnchors.has(dayKey) && (!isPinned || regular.length === 0)) {
         this.dateAnchors.set(dayKey, anchor || card);
@@ -2593,11 +2669,12 @@ class RecentNotesFeedView extends ItemView {
       if (timer) window.clearTimeout(timer);
       timer = null;
     };
-    this.itemInteractionCleanups.push(() => {
+    card.rnfInteractionCleanup = () => {
       cancel();
       if (releaseTimer) window.clearTimeout(releaseTimer);
       releaseTimer = null;
-    });
+    };
+    this.itemInteractionCleanups.push(card.rnfInteractionCleanup);
 
     card.addEventListener("touchstart", (event) => {
       if (!event.touches || event.touches.length !== 1) return;
