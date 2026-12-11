@@ -1,0 +1,21 @@
+# Local editor files and generated artifacts
+data.json
+data-*.json
+*.local.json
+.env
+.env.*
+*.key
+*.pem
+node_modules/
+.vscode/
+.idea/
+backups/
+work/
+*.log
+*.tmp
+*.bak
+*.zip
+*.canvas
+*.srt
+Thumbs.db
+.DS_Store
