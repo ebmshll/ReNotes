@@ -16,6 +16,13 @@
 - Typing no longer computes a hash of the whole note when the result would not be used: files over the hash size limit, or with edit tracking or content confirmation turned off.
 - **繁體中文：**卡片預覽只讀筆記開頭，取到最多三行就停，不再清理整篇；1 MB 筆記解析約從 37ms 降到 3ms，記憶體快取每篇只存三行預覽（1,200 篇 50 KB 筆記約從 115 MB 降到 2 MB），預覽內容與先前完全一致。資料夾篩選與釘選清單每次重新整理只讀一次。打字時若雜湊不會被用到（檔案超過大小上限、或關閉編輯追蹤與內容確認），就不再計算整篇雜湊。
 
+## Unreleased — Performance, step 2 / 效能改善第二步
+
+- The sort order is kept between refreshes. A refresh re-scores only the notes that a vault event or an activity record says changed, instead of sorting every note again; every note is still checked on the first refresh, after a folder is moved or deleted, on a manual refresh and at least every 30 seconds. In the benchmark a refresh with nothing changed drops from about 99 ms to under 1 ms on 100,000 notes, and a refresh after one edit from about 119 ms to about 9 ms. The first refresh after launch takes somewhat longer while the order is built (about 146 to 210 ms on 100,000 notes). A random test of 7,500 edits, renames, deletes, pins and folder filters compares the result with the full sort and finds no difference. In debug mode the plugin compares the two every 20 refreshes and reports any difference in the console.
+- When settings, filters and layout are unchanged, a refresh redraws only the list and moves unchanged cards instead of drawing them again. After one edit in a 50-card list, about 72 page elements are created instead of about 700, image thumbnails are not reloaded, and the header, search box and filter panel stay as they are. A test compares the result with a fresh full draw after every step and checks that each card still opens its own note.
+- Background refreshes after edits, saves and note switches wait until Obsidian is idle, for at most one second. A ReNotes tab that is hidden (another sidebar tab is showing, or the sidebar is collapsed) refreshes when it shows again instead of in the background. The refresh button and command always refresh at once.
+- **繁體中文：**排序結果在重新整理之間保留，只重新計算有變動的筆記；第一次載入、資料夾移動或刪除、手動重新整理時，以及至少每 30 秒，仍會完整檢查全部筆記。測試中 10 萬篇時，沒有變動的重新整理約從 99ms 降到 1ms 以下，改一篇後約從 119ms 降到 9ms；啟動後第一次會稍慢（約 146ms 到 210ms）。設定、篩選和版面沒變時只重畫清單，沒變的卡片直接沿用，改一篇後新建的頁面元素約從 700 個降到 72 個，縮圖不會重新載入。編輯後的背景重新整理改在 Obsidian 閒置時進行，最多延後一秒；ReNotes 分頁看不到時（側欄切到別的分頁或收起），等再次顯示時才重新整理。重新整理按鈕和指令一律立即執行。
+
 ## 1.3.0 — Flexible layouts and smarter recent notes / 多種版面與近期筆記改進
 
 - Release the four list layouts with separate desktop/mobile preferences: Classic cards, Compact list, Slim cards and Two-column wall. Desktop keeps Classic cards; mobile defaults to Slim cards. Choose Mobile layout → Classic cards to restore the previous appearance.

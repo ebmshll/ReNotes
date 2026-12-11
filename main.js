@@ -1566,8 +1566,23 @@ class RecentNotesFeedView extends ItemView {
     await this.refresh();
   }
 
+  // A view in a hidden tab or collapsed sidebar has no boxes on screen. Only when
+  // its size can be watched, so that it is refreshed the moment it shows again.
+  isHiddenFromView() {
+    const root = this.rootEl;
+    if (!root || !root.isConnected || typeof ResizeObserver === "undefined" || typeof root.getClientRects !== "function") return false;
+    return root.getClientRects().length === 0;
+  }
+
   async refresh(options = {}) {
     if (!this.rootEl) return;
+    if (!(options && options.force) && this.isHiddenFromView()) {
+      // Nobody can see it: refresh when it shows again instead.
+      this.hiddenRefreshPending = true;
+      this.observeWidth();
+      return;
+    }
+    this.hiddenRefreshPending = false;
     if (options && options.force) this.lastRenderSignature = null;
     if (this.loading) {
       this.refreshPending = true;
@@ -1742,6 +1757,7 @@ class RecentNotesFeedView extends ItemView {
       if (!this.rootEl) return;
       const entry = entries.find((value) => value.target === this.rootEl);
       if (entry) this.updateWidth(entry.borderBoxSize && entry.borderBoxSize[0] ? entry.borderBoxSize[0].inlineSize : entry.contentRect.width);
+      if (this.hiddenRefreshPending && !this.isHiddenFromView()) this.refresh();
     });
     this.resizeObserver.observe(this.rootEl);
   }
@@ -3844,7 +3860,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     this.savePinsDebounced = debounce(() => this.savePinnedSettings(), 300);
     this.saveActivityDebounced = debounce(() => this.saveActivity(), 1500);
     this.saveEffectiveDebounced = debounce(() => this.saveEffectiveRecords(), 1500);
-    this.refreshForActivityDebounced = debounce(() => this.refreshViews(), 500);
+    this.refreshForActivityDebounced = debounce(() => this.scheduleIdleRefresh(), 500);
 
     this.registerEvent(this.app.workspace.on("layout-change", () => {
       if (this.unloaded) return;
@@ -3889,7 +3905,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
 
     this.addSettingTab(new RecentNotesFeedSettingTab(this.app, this));
 
-    this.scheduleRefresh = debounce(() => this.refreshViews(), this.settings.debounceMs);
+    this.scheduleRefresh = debounce(() => this.scheduleIdleRefresh(), this.settings.debounceMs);
 
     this.registerEvent(this.app.vault.on("modify", (file) => this.onVaultChanged(file)));
     this.registerEvent(this.app.vault.on("create", (file) => this.onVaultChanged(file)));
@@ -3997,6 +4013,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     for (const fn of [this.saveActivityDebounced, this.saveEffectiveDebounced, this.refreshForActivityDebounced, this.scheduleRefresh]) {
       if (fn && fn.cancel) fn.cancel();
     }
+    this.cancelIdleRefresh();
     this.saveActivity();
     if (this.effectiveDirty) this.saveEffectiveRecords();
   }
@@ -4859,6 +4876,28 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
     leaf = this.getPreferredSidebarLeaf();
     if (leaf) await leaf.setViewState({ type: VIEW_TYPE_RECENT_NOTES_FEED, active: false });
     return leaf;
+  }
+
+  // Background refreshes (after edits, saves and note switches) wait until the app is
+  // idle, at most one second, so they never land in the middle of typing or scrolling.
+  scheduleIdleRefresh() {
+    if (this.unloaded || this.idleRefreshHandle != null) return;
+    const run = () => {
+      this.idleRefreshHandle = null;
+      if (!this.unloaded) this.refreshViews();
+    };
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      this.idleRefreshHandle = window.requestIdleCallback(run, { timeout: 1000 });
+    } else {
+      run();
+    }
+  }
+
+  cancelIdleRefresh() {
+    if (this.idleRefreshHandle != null && typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(this.idleRefreshHandle);
+    }
+    this.idleRefreshHandle = null;
   }
 
   async refreshViews() {
