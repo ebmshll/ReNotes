@@ -1,5 +1,15 @@
 # Changelog / 更新紀錄
 
+## Unreleased — Timeline layout / 時間軸版面
+
+- New **Timeline** layout, chosen under Settings → List layout. Each note is one spacious row: its type icon, its title, and one line that says whether you edited or opened it and when ("Edited · 14:22"). A thumbnail sits on the right only when the note has a picture, is a Canvas, or is an image; other rows have none. The preview text, folder and tags move into the title's tooltip.
+- A Canvas row says how many notes it links to; press that to show the links, and press a link to open it.
+- A quiet date column on the right jumps to today, yesterday, each day of the past week, this year's months and earlier years, and marks the date in view. It hides in narrow sidebars.
+- The search field stays open, and every active filter shows under it as a token you can remove in one press.
+- Keys: ↑ ↓ Home End move between rows, P pins or unpins the focused row, / jumps to search, 1 to 9 open your pinned notes. Enter, Ctrl/Cmd+Enter, Space and the context-menu key work as before.
+- Existing layouts and their defaults are unchanged.
+- **繁體中文：**新增「時間軸」版面（設定 → 清單版面）。一篇一列、留白較多：左邊是類型圖示，接著標題，下面一行寫「改過 · 14:22」或「開過 · 14:22」。只有含圖片的筆記、Canvas 和圖片檔會在右側顯示縮圖，其他列沒有。摘要、資料夾和標籤移到標題的提示文字。Canvas 列顯示「連到 N 篇」，按一下展開連結。右側有一排淡色日期，可跳到今天、昨天、過去一週的每一天、今年各月與往年，並標出目前看到的日期；側欄太窄時會隱藏。搜尋列常駐，目前的篩選顯示成可一鍵移除的標籤。鍵盤：↑↓、Home、End 在列間移動，P 釘選或取消釘選，/ 跳到搜尋，1–9 開啟釘選的筆記。原有版面與預設值不變。
+
 ## Unreleased — Review fixes / 審查修正
 
 - Keep the sidebar's scroll position, open filter panel and search focus when the list refreshes, and skip the redraw entirely when nothing visible changed. Autosave no longer makes the list jump back to the top. The refresh button still forces a full redraw.

@@ -25,6 +25,16 @@ const EN_TRANSLATIONS = Object.freeze({
   "緊湊清單": "Compact list",
   "瘦身卡片": "Slim cards",
   "雙欄牆": "Two-column wall",
+  "時間軸": "Timeline",
+  "一行一篇，寫明改過或開過；有圖片才顯示縮圖。": "One line per note that says when you edited or opened it; thumbnails only when there is a picture.",
+  "改過": "Edited",
+  "開過": "Opened",
+  "連到 {0} 篇": "{0} linked",
+  "顯示 {0} 篇連結的筆記": "Show {0} linked notes",
+  "移除篩選：{0}": "Remove filter: {0}",
+  "目前篩選": "Active filters",
+  "日期導覽": "Date navigation",
+  "跳到{0}": "Jump to {0}",
   "完整卡片，隨側欄寬度收合。": "Full cards that adapt to sidebar width.",
   "兩行清單，快速瀏覽更多筆記。": "Two-line rows for browsing more notes.",
   "精簡卡片，保留摘要與一顆標籤。": "Smaller cards with a preview and one tag.",
@@ -499,8 +509,8 @@ const RENOTES_ICON = '<g transform="scale(4.1666667)" fill="none" stroke="curren
 
 const DEFAULT_SETTINGS = {
   layoutVersion: 6,
-  listLayout: "classic", // classic | list | slim | wall
-  mobileListLayout: "slim", // follow | classic | list | slim | wall
+  listLayout: "classic", // classic | list | slim | wall | timeline
+  mobileListLayout: "slim", // follow | classic | list | slim | wall | timeline
   interfaceLanguage: "auto", // auto | zh-TW | en
   pinnedPaths: [],
   maxNotes: 50,
@@ -1052,6 +1062,36 @@ function formatNoteTime(timestamp, now = Date.now()) {
   return (date.getFullYear() === new Date(now).getFullYear() ? "" : date.getFullYear() + "/") + (date.getMonth() + 1) + "/" + date.getDate();
 }
 
+// Timeline rows say what happened in a word: opened, or edited (every other reason).
+function getTimelineReasonText(reason) {
+  const opened = reason === "最近開啟" || reason === tr("最近開啟");
+  return tr(opened ? "開過" : "改過");
+}
+
+// The rail beside the timeline: today, yesterday, each day of the past week, then months
+// of this year and whole earlier years. Each stop jumps to its newest day.
+function getTimelineRailStops(dateIndex, now = Date.now(), limit = 12) {
+  const stops = [];
+  const seen = new Set();
+  const thisYear = new Date(now).getFullYear();
+  for (const entry of Array.isArray(dateIndex) ? dateIndex : []) {
+    const group = getDateGroup(entry.timestamp, now);
+    const date = new Date(entry.timestamp);
+    let label;
+    if (group.key === "today" || group.key === "yesterday") label = group.label;
+    else if (group.key === "week") label = formatNoteTime(entry.timestamp, now);
+    else if (date.getFullYear() !== thisYear) label = String(date.getFullYear());
+    else label = resolveReNotesLanguage() === "en"
+      ? new Intl.DateTimeFormat("en-US", { month: "short" }).format(date)
+      : (date.getMonth() + 1) + "月";
+    if (seen.has(label)) continue;
+    seen.add(label);
+    stops.push({ key: entry.key, label });
+    if (stops.length >= limit) break;
+  }
+  return stops;
+}
+
 function getWidthClass(width, previous) {
   if (!Number.isFinite(width) || width <= 0) return previous || "wide";
   if (previous === "wall" && width >= 512) return "wall";
@@ -1306,7 +1346,7 @@ function getMobileLayout(settings) {
 }
 
 function getListLayout(settings, width = Infinity) {
-  const layouts = ["classic", "list", "slim", "wall"];
+  const layouts = ["classic", "list", "slim", "wall", "timeline"];
   const desktop = layouts.includes(settings && settings.listLayout) ? settings.listLayout : "classic";
   const mobile = settings && settings.mobileListLayout;
   const requested = isMobilePlatform() ? (mobile === "follow" ? desktop : layouts.includes(mobile) ? mobile : "slim") : desktop;
@@ -1718,6 +1758,7 @@ class RecentNotesFeedView extends ItemView {
 
   async onClose() {
     this.clearItemInteractions();
+    this.clearDateRail();
     if (this.dateNavigatorCleanup) this.dateNavigatorCleanup();
     this.dateNavigatorCleanup = null;
     this.pendingDateJump = null;
@@ -1770,7 +1811,9 @@ class RecentNotesFeedView extends ItemView {
     const changed = this.listLayout && this.listLayout !== layout;
     this.listLayout = layout;
     // Classic deliberately adds no layout class: preserve beta.5 DOM and CSS output.
-    for (const name of ["list", "slim", "wall"]) this.rootEl.toggleClass(`recent-notes-layout-${name}`, layout === name);
+    // Timeline builds on the compact list's header and rows, so it carries both classes.
+    for (const name of ["list", "slim", "wall"]) this.rootEl.toggleClass(`recent-notes-layout-${name}`, layout === name || (name === "list" && layout === "timeline"));
+    this.rootEl.toggleClass("recent-notes-layout-timeline", layout === "timeline");
     this.rootEl.toggleClass("recent-notes-wall-auto", layout === "wall" && !isMobilePlatform() && this.layoutWidth > 520);
     if (changed && !this.renderingLayout && this.listEl) this.render();
     if (this.filterButton) this.filterButton.setAttribute("aria-label", this.rootEl.dataset.width === "tiny" ? tr("搜尋與篩選") : tr("篩選"));
@@ -1834,6 +1877,12 @@ class RecentNotesFeedView extends ItemView {
     this.applyDensityClass();
     this.renderingLayout = false;
     if (this.listLayout !== "classic" && !this.plugin.settings.showSearch) this.searchExpanded = false;
+    // The timeline keeps its search field open; there is no button to fold it away.
+    if (this.listLayout === "timeline" && this.plugin.settings.showSearch) this.searchExpanded = true;
+    if (!this.timelineKeyHandler) {
+      this.timelineKeyHandler = (event) => this.handleTimelineKeydown(event);
+      root.addEventListener("keydown", this.timelineKeyHandler);
+    }
     this.lastRenderContext = this.getRenderContext();
 
     const top = root.createDiv({ cls: "recent-notes-feed-top" });
@@ -1845,6 +1894,8 @@ class RecentNotesFeedView extends ItemView {
 
     const tools = (this.listLayout === "classic" ? top : header).createDiv({ cls: "recent-notes-feed-tools" });
     root.toggleClass("recent-notes-search-expanded", this.searchExpanded);
+    this.filterTokensEl = this.listLayout === "timeline"
+      ? top.createDiv({ cls: "rnf-filter-tokens", attr: { role: "group", "aria-label": tr("目前篩選") } }) : null;
     const panel = top.createDiv({ cls: "recent-notes-filter-panel" });
     panel.id = `rnf-filters-${++RecentNotesFeedView.panelId}`;
     panel.hidden = true;
@@ -1909,6 +1960,20 @@ class RecentNotesFeedView extends ItemView {
         this.renderList();
       });
       search.addEventListener("keydown", (event) => {
+        if (this.listLayout === "timeline" && (event.key === "Escape" || event.key === "ArrowDown")) {
+          // Escape clears the query first, then hands focus to the list; the field stays open.
+          event.preventDefault();
+          if (event.key === "Escape" && search.value) {
+            this.searchQuery = "";
+            search.value = "";
+            clearSearch.toggleClass("is-visible", false);
+            this.renderList();
+          } else {
+            const first = this.listEl && this.listEl.querySelector(".recent-note-item");
+            if (first) first.focus();
+          }
+          return;
+        }
         if (event.key === "Escape") {
           this.searchExpanded = false;
           root.removeClass("recent-notes-search-expanded");
@@ -2000,15 +2065,7 @@ class RecentNotesFeedView extends ItemView {
       ...(this.plugin.settings.includeCanvas !== false ? [{ value: "canvas", label: "Canvas" }] : []),
       ...getSelectedFileTypes(this.plugin.settings).map(value => ({ value, label: tr(FILE_TYPE_LABELS[value]) }))
     ];
-    const updateChips = () => {
-      const selected = this.getCurrentTypeFilters();
-      for (const chip of container.querySelectorAll(".recent-notes-filter-chip")) {
-        const key = chip.dataset.filter;
-        const active = key === "all" ? selected.length === 0 : selected.includes(key);
-        chip.toggleClass("is-active", active);
-        chip.setAttribute("aria-pressed", String(active));
-      }
-    };
+    const updateChips = () => this.syncTypeChips(container);
     for (const option of options) {
       const button = container.createEl("button", {
         cls: "recent-notes-filter-chip",
@@ -2024,20 +2081,186 @@ class RecentNotesFeedView extends ItemView {
           selected.includes(option.value) ? selected.filter(key => key !== option.value)
             : [...selected, option.value], this.plugin.settings
         );
-        this.selectedTypeFilters = next;
-        this.typeFilter = legacyTypeFilter(next);
-        this.configuredTypeFilter = JSON.stringify(next);
-        updateChips();
-        this.renderList();
-        if (this.plugin.settings.rememberTypeFilter !== false) {
-          this.plugin.settings.typeFilterSelection = [...next];
-          void this.plugin.saveSettings().catch(error => {
-            console.warn("ReNotes: could not save recent file-type preferences", error);
-          });
-        }
+        this.applyTypeSelection(next);
       });
     }
     updateChips();
+  }
+
+  syncTypeChips(scope = this.rootEl) {
+    if (!scope) return;
+    const selected = this.getCurrentTypeFilters();
+    for (const chip of scope.querySelectorAll(".recent-notes-filter-chip")) {
+      const key = chip.dataset.filter;
+      const active = key === "all" ? selected.length === 0 : selected.includes(key);
+      chip.toggleClass("is-active", active);
+      chip.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  // One path for every change of the type selection: panel chips and timeline filter tokens.
+  applyTypeSelection(next) {
+    this.selectedTypeFilters = next;
+    this.typeFilter = legacyTypeFilter(next);
+    this.configuredTypeFilter = JSON.stringify(next);
+    this.syncTypeChips();
+    this.renderList();
+    if (this.plugin.settings.rememberTypeFilter !== false) {
+      this.plugin.settings.typeFilterSelection = [...next];
+      void this.plugin.saveSettings().catch(error => {
+        console.warn("ReNotes: could not save recent file-type preferences", error);
+      });
+    }
+  }
+
+  // Timeline: every active filter shows under the search field and can be removed in one press.
+  renderFilterTokens() {
+    const el = this.filterTokensEl;
+    if (!el) return;
+    el.empty();
+    const tokens = [];
+    const colon = resolveReNotesLanguage() === "en" ? ": " : "：";
+    const typeName = (type) => type === "markdown" ? tr("筆記") : type === "canvas" ? "Canvas" : tr(FILE_TYPE_LABELS[type] || "檔案");
+    for (const type of this.getCurrentTypeFilters()) {
+      tokens.push({ label: typeName(type), remove: () => this.applyTypeSelection(this.getCurrentTypeFilters().filter(key => key !== type)) });
+    }
+    const overrides = this.filterOverrides || {};
+    const saved = this.plugin.settings;
+    const has = (key) => Object.prototype.hasOwnProperty.call(overrides, key);
+    const dropOverride = (key) => () => {
+      delete this.filterOverrides[key];
+      this.refresh();
+    };
+    for (const [key, name] of [["includedFolders", "資料夾"], ["excludedFolders", "排除資料夾"], ["excludedTags", "排除標籤"]]) {
+      if (!has(key) || normalizeList(overrides[key]).join("\n") === normalizeList(saved[key]).join("\n")) continue;
+      const value = normalizeList(overrides[key]).join(", ");
+      tokens.push({ label: tr(name) + colon + (value || "—"), remove: dropOverride(key) });
+    }
+    if (has("sortMode") && overrides.sortMode !== saved.sortMode) {
+      tokens.push({ label: tr("排序方式") + colon + sortModeFriendlyName(overrides.sortMode), remove: dropOverride("sortMode") });
+    }
+    el.hidden = tokens.length === 0;
+    for (const token of tokens) {
+      const button = el.createEl("button", { cls: "rnf-filter-token", attr: { type: "button", "aria-label": trf("移除篩選：{0}", token.label) } });
+      button.createSpan({ cls: "rnf-filter-token-label", text: token.label });
+      button.createSpan({ cls: "rnf-filter-token-remove", text: "×", attr: { "aria-hidden": "true" } });
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        const search = this.rootEl && this.rootEl.querySelector(".recent-notes-feed-search");
+        token.remove();
+        const next = this.filterTokensEl && this.filterTokensEl.querySelector(".rnf-filter-token");
+        if (next) next.focus();
+        else if (search && search.isConnected) search.focus();
+      });
+    }
+  }
+
+  clearDateRail() {
+    if (this.dateRailCleanup) this.dateRailCleanup();
+    this.dateRailCleanup = null;
+    if (this.dateRailEl) this.dateRailEl.remove();
+    this.dateRailEl = null;
+    if (this.rootEl) this.rootEl.removeClass("rnf-has-date-rail");
+  }
+
+  // A quiet column of dates beside the timeline: press one to jump there; the date in view is marked.
+  renderDateRail(dateIndex, generation) {
+    this.clearDateRail();
+    const root = this.rootEl;
+    if (!root || !this.listEl || this.listLayout !== "timeline") return;
+    const stops = getTimelineRailStops(dateIndex);
+    if (stops.length < 2) return;
+    const rail = root.createEl("nav", { cls: "rnf-date-rail", attr: { "aria-label": tr("日期導覽") } });
+    root.insertBefore(rail, this.listEl);
+    const inner = rail.createDiv({ cls: "rnf-date-rail-inner" });
+    const buttons = stops.map((stop) => {
+      const button = inner.createEl("button", { cls: "rnf-date-rail-stop", attr: { type: "button", "data-date-key": stop.key, "aria-label": trf("跳到{0}", stop.label) } });
+      button.textContent = stop.label;
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.jumpToRecentDate(stop.key, generation);
+      });
+      return button;
+    });
+    this.dateRailEl = rail;
+    root.addClass("rnf-has-date-rail");
+    let frame = 0;
+    const mark = () => {
+      frame = 0;
+      if (!this.rootEl || generation !== this.renderGeneration) return;
+      const top = root.querySelector(".recent-notes-feed-top");
+      const limit = root.getBoundingClientRect().top
+        + (this.plugin.settings.stickyHeader && top ? top.getBoundingClientRect().height : 0) + 12;
+      let current = 0;
+      stops.forEach((stop, index) => {
+        const anchor = this.dateAnchors && this.dateAnchors.get(stop.key);
+        if (anchor && anchor.isConnected && anchor.getBoundingClientRect().top <= limit) current = index;
+      });
+      buttons.forEach((button, index) => {
+        button.toggleClass("is-current", index === current);
+        if (index === current) button.setAttribute("aria-current", "true");
+        else button.removeAttribute("aria-current");
+      });
+    };
+    const onScroll = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame ? window.requestAnimationFrame(mark) : window.setTimeout(mark, 16);
+    };
+    root.addEventListener("scroll", onScroll, { passive: true });
+    this.dateRailCleanup = () => {
+      root.removeEventListener("scroll", onScroll);
+      if (frame && window.cancelAnimationFrame) window.cancelAnimationFrame(frame);
+      frame = 0;
+    };
+    mark();
+  }
+
+  // Timeline keys, on top of Enter, Space and the context-menu key that every card already has:
+  // arrows, Home and End move between rows, P pins, / searches and 1 to 9 open pinned notes.
+  handleTimelineKeydown(event) {
+    if (this.listLayout !== "timeline" || !this.listEl || event.defaultPrevented || event.altKey) return;
+    const target = event.target;
+    if (!target || target.isContentEditable || (target.matches && target.matches("input, textarea, select"))) return;
+    const plain = !event.ctrlKey && !event.metaKey;
+    const card = target.closest ? target.closest(".recent-note-item") : null;
+    const onCard = !!card && card === target && this.listEl.contains(card);
+    if (onCard && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      const cards = Array.from(this.listEl.querySelectorAll(".recent-note-item"));
+      const index = cards.indexOf(card);
+      const next = event.key === "Home" ? cards[0] : event.key === "End" ? cards[cards.length - 1]
+        : cards[index + (event.key === "ArrowDown" ? 1 : -1)];
+      event.preventDefault();
+      if (next) next.focus();
+      else if (event.key === "ArrowUp") {
+        const search = this.rootEl.querySelector(".recent-notes-feed-search");
+        if (search) search.focus();
+      }
+      return;
+    }
+    if (onCard && plain && !event.shiftKey && (event.key === "p" || event.key === "P")) {
+      const path = card.dataset.path;
+      if (!path) return;
+      event.preventDefault();
+      this.pendingFocus = { path, until: Date.now() + 2000 };
+      this.plugin.setPinned(path, !this.plugin.isPinned(path));
+      return;
+    }
+    if (plain && event.key === "/") {
+      const search = this.rootEl.querySelector(".recent-notes-feed-search");
+      if (!search) return;
+      event.preventDefault();
+      search.focus();
+      if (typeof search.select === "function") search.select();
+      return;
+    }
+    if (plain && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+      const pinnedCard = this.listEl.querySelectorAll(".recent-notes-pinned-items .recent-note-item")[Number(event.key) - 1];
+      const item = pinnedCard && (this.items || []).find((entry) => entry.path === pinnedCard.dataset.path);
+      if (!item) return;
+      event.preventDefault();
+      this.openItem(item, event, false);
+    }
   }
 
   getFilterSettings() {
@@ -2310,6 +2533,7 @@ class RecentNotesFeedView extends ItemView {
     this.dateNavigatorCleanup = null;
     this.pendingDateJump = null;
     this.dateAnchors = new Map();
+    this.clearDateRail();
     this.listEl.empty();
     // Cards from the last draw, by path; unchanged ones are moved into the new list.
     const previousCards = this.cardCache || new Map();
@@ -2319,6 +2543,7 @@ class RecentNotesFeedView extends ItemView {
     let visibleItems = this.getFilteredItems();
     this.updateCount(visibleItems.length);
     if (this.filterButton) this.filterButton.toggleClass("has-filters", this.hasActiveFilters());
+    this.renderFilterTokens();
 
     if (visibleItems.length === 0) {
       const empty = this.listEl.createDiv({ cls: "recent-notes-feed-empty" });
@@ -2342,6 +2567,7 @@ class RecentNotesFeedView extends ItemView {
     // Date counts mirror the chronological (non-pinned) section, not the pinned collection.
     const dateIndex = getRecentDateIndex(regular.length ? regular : pinned);
     visibleItems = pinned.concat(regular);
+    this.renderDateRail(regular.length ? dateIndex : [], generation);
     const groups = new Map();
     let pinnedItems = null;
     let dateNavigatorRendered = false;
@@ -2401,6 +2627,11 @@ class RecentNotesFeedView extends ItemView {
 
       const card = this.takeOrRenderCard(item, currentPath, container, isPinned, previousCards, cardContext);
       card.dataset.day = dayKey;
+      if (this.pendingFocus && this.pendingFocus.path === item.path) {
+        // After P pins or unpins a row, keyboard focus follows the row to its new place.
+        if (Date.now() <= this.pendingFocus.until) card.focus();
+        this.pendingFocus = null;
+      }
       if (!this.dateAnchors.has(dayKey) && (!isPinned || regular.length === 0)) {
         this.dateAnchors.set(dayKey, anchor || card);
         if (this.pendingDateJump && this.pendingDateJump.generation === generation
@@ -2482,6 +2713,55 @@ class RecentNotesFeedView extends ItemView {
       }
     });
     handle.addEventListener("dragend", () => card.removeClass("rnf-is-dragging"));
+  }
+
+  // Timeline row: type icon, title, and one line of "edited · 14:22". The preview text, folder and
+  // tags move into the title's tooltip; a thumbnail sits on the right only when the item has a picture.
+  arrangeTimelineRow(card, item, body, bottom) {
+    card.addClass("rnf-timeline-row");
+    const lead = card.createSpan({ cls: "rnf-timeline-icon" });
+    card.insertBefore(lead, body);
+    const icon = bottom.querySelector(".rnf-filetype-icon");
+    if (icon) lead.appendChild(icon);
+    const details = [item.path];
+    const snippet = body.querySelector(".recent-note-snippet");
+    if (snippet) {
+      details.push(snippet.textContent);
+      snippet.remove();
+    }
+    if (this.plugin.settings.showTags && Array.isArray(item.tags) && item.tags.length) {
+      details.push(item.tags.map((tag) => String(tag).startsWith("#") ? tag : "#" + tag).join(" "));
+    }
+    const title = body.querySelector(".recent-note-title");
+    if (title) title.title = details.join("\n");
+    const time = bottom.querySelector(".recent-note-time");
+    bottom.remove();
+    const meta = body.createDiv({ cls: "rnf-layout-meta rnf-timeline-meta" });
+    if (this.plugin.settings.showSortReason !== false && item.sortReason) {
+      meta.createSpan({ cls: "rnf-timeline-reason", text: getTimelineReasonText(item.sortReason) });
+      meta.createSpan({ cls: "rnf-timeline-sep", text: " · ", attr: { "aria-hidden": "true" } });
+    }
+    if (time) meta.appendChild(time);
+    const linked = item.type === "canvas" && item.canvas ? filterCanvasDocumentLinks(item.canvas.linkedFiles) : [];
+    if (linked.length && this.plugin.settings.showCanvasLinkedFiles !== false
+      && !shouldHideCanvasDetailsOnMobile(this.plugin.settings)) {
+      meta.createSpan({ cls: "rnf-timeline-sep", text: " · ", attr: { "aria-hidden": "true" } });
+      const toggle = meta.createEl("button", { cls: "rnf-timeline-links", attr: {
+        type: "button", "aria-expanded": "false", "aria-label": trf("顯示 {0} 篇連結的筆記", linked.length)
+      } });
+      toggle.createSpan({ text: trf("連到 {0} 篇", linked.length) });
+      toggle.createSpan({ cls: "rnf-timeline-links-chevron", text: "›", attr: { "aria-hidden": "true" } });
+      toggle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const open = body.querySelector(".rnf-timeline-details");
+        if (open) open.remove();
+        else this.renderCanvasDetails(body.createDiv({ cls: "rnf-timeline-details" }), item);
+        toggle.setAttribute("aria-expanded", String(!open));
+        card.toggleClass("is-expanded", !open);
+      });
+      toggle.addEventListener("keydown", (event) => event.stopPropagation());
+    }
   }
 
   renderItemCard(item, currentPath, container = this.listEl, pinned = this.plugin.isPinned(item.path)) {
@@ -2583,7 +2863,9 @@ class RecentNotesFeedView extends ItemView {
         try { img.setAttribute("src", this.plugin.app.vault.getResourcePath(file)); } catch (error) { discard(); }
       }
     }
-    if (!classic) {
+    if (layout === "timeline") {
+      this.arrangeTimelineRow(card, item, body, bottom);
+    } else if (!classic) {
       bottom.addClass("rnf-layout-meta");
       // Reuse the same content and time nodes; new layouts only change their placement.
       if (layout === "list") {
@@ -2603,10 +2885,11 @@ class RecentNotesFeedView extends ItemView {
     const longPressAvailable = isMobileOptimized(this.plugin.settings) && this.plugin.settings.mobileLongPressMenu !== false;
     const showMenu = classic ? isMobilePlatform() && this.plugin.settings.mobileShowMenuButton !== false
       : layout === "list" ? (isMobilePlatform() ? !longPressAvailable : this.plugin.settings.mobileLongPressMenu === false)
+      : layout === "timeline" ? (isMobilePlatform() ? !longPressAvailable : true)
       : !isMobilePlatform() || this.plugin.settings.mobileShowMenuButton !== false || !longPressAvailable;
     if (showMenu) {
       card.addClass("has-menu");
-      const menuButton = (classic || layout === "list" ? card : bottom).createEl("button", {
+      const menuButton = (classic || layout === "list" || layout === "timeline" ? card : bottom).createEl("button", {
         cls: "recent-note-menu-button",
         attr: { "aria-label": tr("開啟 ") + displayTitle + tr(" 的選單") }
       });
@@ -2939,7 +3222,8 @@ class RecentNotesFeedSettingTab extends PluginSettingTab {
         ["classic", "經典卡片", "完整卡片，隨側欄寬度收合。"],
         ["list", "緊湊清單", "兩行清單，快速瀏覽更多筆記。"],
         ["slim", "瘦身卡片", "精簡卡片，保留摘要與一顆標籤。"],
-        ["wall", "雙欄牆", "由左至右排列，適合看圖找筆記。"]
+        ["wall", "雙欄牆", "由左至右排列，適合看圖找筆記。"],
+        ["timeline", "時間軸", "一行一篇，寫明改過或開過；有圖片才顯示縮圖。"]
       ];
       if (key === "mobileListLayout") entries.unshift(["follow", "跟隨桌機", "使用桌機選擇的版面。"]);
       const radios = [];
@@ -2952,7 +3236,7 @@ class RecentNotesFeedSettingTab extends PluginSettingTab {
         radios.push({ input, label });
         if (value !== "follow") {
           const preview = label.createDiv({ cls: `rnf-layout-mini rnf-layout-mini-${value}`, attr: { "aria-hidden": "true" } });
-          for (let i = 0; i < (value === "list" ? 5 : value === "wall" ? 4 : value === "classic" ? 2 : 3); i += 1) {
+          for (let i = 0; i < (value === "list" || value === "timeline" ? 5 : value === "wall" ? 4 : value === "classic" ? 2 : 3); i += 1) {
             const row = preview.createSpan({ cls: "rnf-layout-mini-row" });
             row.createSpan(); row.createSpan();
           }
@@ -6281,7 +6565,7 @@ module.exports = class RecentNotesFeedPlugin extends Plugin {
 
 module.exports.__test = {
   EFFECTIVE_STORAGE_KEY, RENOTES_ICON, contentFingerprint, stableSerialize, normalizeEffectiveRecords, pruneEffectiveRecords, getEffectiveTime,
-  DEFAULT_SETTINGS, getListLayout, tr, trf, resolveReNotesLanguage, setReNotesLanguagePreference, EN_TRANSLATIONS, ACTIVITY_STORAGE_KEY, RecentNotesFeedView, RecentNotesFeedSettingTab, ReNotesDeleteModal, getSortDeviceHint,
+  DEFAULT_SETTINGS, getListLayout, getTimelineRailStops, getTimelineReasonText, tr, trf, resolveReNotesLanguage, setReNotesLanguagePreference, EN_TRANSLATIONS, ACTIVITY_STORAGE_KEY, RecentNotesFeedView, RecentNotesFeedSettingTab, ReNotesDeleteModal, getSortDeviceHint,
   mergeActivity, formatRelativeTime, getSecondLine, simpleContentHash, pruneActivity, computeSortInfo,
    getDateGroup, formatDateGroup, formatNoteTime, getRecentLocalDayKey, formatRecentDateLabel, getRecentDateIndex, truncateRecentCanvasLink, getWidthClass, scaleCanvasNodes, parseCanvasContent, normalizePinnedPaths,
    getLayoutDensity, getEffectiveSnippetLines, normalizeImageLink, findNoteImagePath, getImageFile
