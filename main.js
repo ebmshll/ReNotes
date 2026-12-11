@@ -2293,7 +2293,9 @@ class RecentNotesFeedView extends ItemView {
       await this.plugin.saveSettings();
     }
     this.filterOverrides = {};
-    await this.refresh();
+    // Rebuild the search field and filter controls as well as the list.
+    this.lastRenderContext = null;
+    await this.refresh({ force: true });
   }
 
   renderFilterPanel(panel) {
